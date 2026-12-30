@@ -2,7 +2,9 @@
 
 **简体中文** | [English](README.md) | [GitHub](https://github.com/evebeam/beamfeed)
 
-面向个人本地媒体库、NAS、自建媒体网关与 AI Agent 的轻量级、无状态、只读 HTTP/JSON 媒体源开放协议规范（OpenAPI 3.1）。
+面向个人本地媒体库、NAS、自建媒体网关与 AI Agent 的语言无关、轻量级、无状态、只读 HTTP/JSON 媒体源开放协议规范（OpenAPI 3.1）。
+
+正式规范正文与 OpenAPI 3.1 Schema 均位于 [`spec/`](spec/) 目录。[`examples/`](examples/) 与 [`tests/`](tests/) 中附带的零依赖 Python 脚本仅用于提供可运行的参考实现与协议一致性验收，服务端和客户端可使用任意语言实现。
 
 ## 核心设计原则
 

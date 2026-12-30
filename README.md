@@ -2,7 +2,9 @@
 
 [简体中文](README.zh-CN.md) | **English** | [GitHub](https://github.com/evebeam/beamfeed)
 
-A lightweight, stateless, read-only HTTP/JSON media feed specification (OpenAPI 3.1) for exposing personal local media libraries, NAS archives, self-hosted media gateways, and AI-agent-managed collections to media players.
+A language-agnostic, lightweight, stateless, read-only HTTP/JSON media feed specification (OpenAPI 3.1) for exposing personal local media libraries, NAS archives, self-hosted media gateways, and AI-agent-managed collections to media players.
+
+The normative specification and OpenAPI 3.1 schema live in [`spec/`](spec/). The zero-dependency Python scripts under [`examples/`](examples/) and [`tests/`](tests/) are provided solely as a runnable reference implementation and conformance test suite; servers and clients can be implemented in any language.
 
 ## Core Design Principles
 
