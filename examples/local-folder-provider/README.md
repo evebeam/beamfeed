@@ -1,8 +1,8 @@
 # Local Folder Reference Server (BeamFeed v1)
 
-A zero-dependency Python 3 (3.9+) reference implementation of **[BeamFeed v1](https://github.com/evebeam/beamfeed)** for serving a personal local media directory over HTTP.
+A zero-dependency Python 3 (3.11+) reference implementation of **[BeamFeed v1](https://github.com/evebeam/beamfeed)** for serving a personal local media directory over HTTP.
 
-零外部依赖的 Python 3（3.9+）示范服务端，用于将个人本地媒体目录以只读方式暴露为符合 **[BeamFeed v1](https://github.com/evebeam/beamfeed)** 规范的 HTTP 服务。
+零外部依赖的 Python 3（3.11+）示范服务端，用于将个人本地媒体目录以只读方式暴露为符合 **[BeamFeed v1](https://github.com/evebeam/beamfeed)** 规范的 HTTP 服务。
 
 ## Quick Start / 快速启动
 

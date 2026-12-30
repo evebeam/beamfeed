@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reference BeamFeed v1 server for a local folder.
 
-Zero external dependencies (Python 3.9+ standard library only).
+Zero external dependencies (Python 3.11+ standard library only).
 Exposes a local directory of personal media files through the 4 read-only
 v1 endpoints plus an authenticated HTTP Range media endpoint.
 """

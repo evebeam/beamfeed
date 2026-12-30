@@ -1,6 +1,6 @@
 """Conformance test suite for BeamFeed v1.
 
-Zero external dependencies (Python 3.9+ standard library only).
+Zero external dependencies (Python 3.11+ standard library only).
 """
 
 from __future__ import annotations
