@@ -1,0 +1,490 @@
+openapi: 3.1.0
+info:
+  title: BeamFeed v1
+  version: "1.0.0"
+  summary: Lightweight read-only HTTP JSON media feed specification for personal and self-hosted media libraries.
+  description: >
+    BeamFeed v1 defines a frozen, stateless, read-only 4-endpoint
+    HTTP JSON contract for exposing personal media catalogs (with optional aggregated
+    searchCatalogId), metadata, direct media streams (with per-stream and per-subtitle
+    headers plus optional expiresAt), external subtitles, and optional intro/outro markers.
+  license:
+    name: MIT
+    url: https://github.com/evebeam/beamfeed/blob/main/LICENSE
+externalDocs:
+  description: BeamFeed v1 Specification
+  url: https://github.com/evebeam/beamfeed
+servers:
+  - url: https://media.example.com
+    description: User-configured provider base URL
+security:
+  - {}
+  - BearerAuth: []
+  - CustomHeaderAuth: []
+paths:
+  /v1/manifest:
+    get:
+      operationId: getManifest
+      summary: Fetch provider manifest and catalog descriptors
+      responses:
+        "200":
+          description: Provider manifest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderManifest"
+        "401":
+          $ref: "#/components/responses/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/ErrorResponse"
+  /v1/catalog/{catalogId}:
+    get:
+      operationId: getCatalog
+      summary: Browse or search items in a catalog
+      parameters:
+        - name: catalogId
+          in: path
+          required: true
+          description: Catalog identifier declared in manifest.catalogs[].id or manifest.searchCatalogId
+          schema:
+            type: string
+            minLength: 1
+        - name: q
+          in: query
+          required: false
+          description: Optional search keyword
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque pagination cursor from a previous page
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of items to return
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated catalog items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogPage"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/ErrorResponse"
+  /v1/meta/{itemId}:
+    get:
+      operationId: getMeta
+      summary: Fetch detailed metadata for a media item
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          description: Media item identifier
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: Detailed media metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaDetail"
+        "401":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/ErrorResponse"
+  /v1/streams/{playableId}:
+    get:
+      operationId: getStreams
+      summary: Resolve direct stream options for a playable media resource
+      parameters:
+        - name: playableId
+          in: path
+          required: true
+          description: Playable resource identifier from MediaSummary, MediaDetail, or Episode
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: Available stream options
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StreamListResponse"
+        "401":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/ErrorResponse"
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+    CustomHeaderAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  responses:
+    ErrorResponse:
+      description: Standard error payload
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+  schemas:
+    MediaKind:
+      type: string
+      enum:
+        - movie
+        - series
+        - video
+    CatalogKind:
+      type: string
+      enum:
+        - movie
+        - series
+        - video
+        - mixed
+    AuthDescriptor:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum:
+            - none
+            - bearer
+            - header
+        headerName:
+          type: string
+          description: Custom header name when type is "header"
+    CatalogDescriptor:
+      type: object
+      required:
+        - id
+        - name
+        - kind
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        kind:
+          $ref: "#/components/schemas/CatalogKind"
+        supportsSearch:
+          type: boolean
+          default: true
+    ProviderManifest:
+      type: object
+      required:
+        - id
+        - name
+        - version
+        - apiVersion
+        - catalogs
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        version:
+          type: string
+        apiVersion:
+          type: string
+          const: "1"
+        description:
+          type: string
+        auth:
+          $ref: "#/components/schemas/AuthDescriptor"
+        searchCatalogId:
+          type:
+            - string
+            - "null"
+          minLength: 1
+          description: Optional aggregated search catalog identifier used for global search without multi-catalog fan-out
+        catalogs:
+          type: array
+          items:
+            $ref: "#/components/schemas/CatalogDescriptor"
+    MediaSummary:
+      type: object
+      required:
+        - id
+        - title
+        - kind
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        originalTitle:
+          type: string
+        kind:
+          $ref: "#/components/schemas/MediaKind"
+        year:
+          type: integer
+        posterURL:
+          type: string
+          format: uri
+        backdropURL:
+          type: string
+          format: uri
+        overview:
+          type: string
+        rating:
+          type: number
+        genres:
+          type: array
+          items:
+            type: string
+        playableId:
+          type: string
+    CatalogPage:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaSummary"
+        nextCursor:
+          type:
+            - string
+            - "null"
+        totalCount:
+          type: integer
+          minimum: 0
+    Episode:
+      type: object
+      required:
+        - id
+        - seasonNumber
+        - episodeNumber
+        - title
+        - playableId
+      properties:
+        id:
+          type: string
+        seasonNumber:
+          type: integer
+          minimum: 0
+        episodeNumber:
+          type: integer
+          minimum: 0
+        title:
+          type: string
+        overview:
+          type: string
+        stillURL:
+          type: string
+          format: uri
+        durationSeconds:
+          type: number
+          minimum: 0
+        playableId:
+          type: string
+    Season:
+      type: object
+      required:
+        - number
+        - episodes
+      properties:
+        number:
+          type: integer
+          minimum: 0
+        title:
+          type: string
+        episodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Episode"
+    MediaDetail:
+      type: object
+      required:
+        - id
+        - title
+        - kind
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        originalTitle:
+          type: string
+        kind:
+          $ref: "#/components/schemas/MediaKind"
+        year:
+          type: integer
+        posterURL:
+          type: string
+          format: uri
+        backdropURL:
+          type: string
+          format: uri
+        overview:
+          type: string
+        rating:
+          type: number
+        genres:
+          type: array
+          items:
+            type: string
+        cast:
+          type: array
+          items:
+            type: string
+        directors:
+          type: array
+          items:
+            type: string
+        durationSeconds:
+          type: number
+          minimum: 0
+        playableId:
+          type: string
+        seasons:
+          type: array
+          items:
+            $ref: "#/components/schemas/Season"
+    SubtitleTrack:
+      type: object
+      required:
+        - id
+        - label
+        - url
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        language:
+          type: string
+        format:
+          type: string
+          enum:
+            - srt
+            - ass
+            - ssa
+            - vtt
+        url:
+          type: string
+          format: uri
+        headers:
+          type: object
+          description: Optional request headers for authenticated subtitle retrieval
+          additionalProperties:
+            type: string
+    TimeRange:
+      type: object
+      required:
+        - startSeconds
+        - endSeconds
+      properties:
+        startSeconds:
+          type: number
+          minimum: 0
+        endSeconds:
+          type: number
+          exclusiveMinimum: 0
+    StreamOption:
+      type: object
+      required:
+        - id
+        - label
+        - url
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        url:
+          type: string
+          format: uri
+        container:
+          type: string
+        videoCodec:
+          type: string
+        audioCodec:
+          type: string
+        width:
+          type: integer
+          minimum: 1
+        height:
+          type: integer
+          minimum: 1
+        bitrate:
+          type: integer
+          minimum: 1
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        expiresAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: Optional ISO-8601 UTC expiration timestamp for dynamic or signed stream URLs
+        subtitles:
+          type: array
+          items:
+            $ref: "#/components/schemas/SubtitleTrack"
+        intro:
+          $ref: "#/components/schemas/TimeRange"
+        outro:
+          $ref: "#/components/schemas/TimeRange"
+    StreamListResponse:
+      type: object
+      required:
+        - streams
+      properties:
+        streams:
+          type: array
+          items:
+            $ref: "#/components/schemas/StreamOption"
+    ErrorBody:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+    ErrorEnvelope:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorBody"
