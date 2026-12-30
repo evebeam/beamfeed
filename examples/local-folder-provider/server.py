@@ -20,6 +20,7 @@ import secrets
 import sys
 import urllib.parse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
@@ -69,10 +70,83 @@ SE_PATTERN_RE = re.compile(r"(?i)(?:^|[\s._-])S(\d{1,2})E(\d{1,3})(?:$|[\s._-])"
 ALT_SE_PATTERN_RE = re.compile(r"(?i)(?:^|[\s._-])(\d{1,2})x(\d{1,3})(?:$|[\s._-])")
 SEASON_DIR_RE = re.compile(r"(?i)^(?:season|s)\s*0*(\d{1,2})$")
 RANGE_HEADER_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+BCP47_TAG_RE = re.compile(
+    r"^[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|\d{3}))?(?:-(?:[A-Za-z0-9]{5,8}|\d[A-Za-z0-9]{3}))*$"
+)
+SUBTITLE_FLAG_TOKENS = {"forced", "default", "sdh", "hi"}
 
 
-def short_hash(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+def short_hash(value: str, length: int = 16) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
+
+
+def format_utc_timestamp(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_rfc3986_query(query: str) -> Dict[str, List[str]]:
+    """Parse query string using RFC 3986 percent-decoding (+ stays literal)."""
+    params: Dict[str, List[str]] = {}
+    if not query:
+        return params
+    for pair in query.split("&"):
+        if not pair:
+            continue
+        if "=" in pair:
+            raw_key, raw_val = pair.split("=", 1)
+        else:
+            raw_key, raw_val = pair, ""
+        key = urllib.parse.unquote(raw_key)
+        val = urllib.parse.unquote(raw_val)
+        params.setdefault(key, []).append(val)
+    return params
+
+
+def parse_subtitle_suffix(suffix: str) -> Tuple[Optional[str], bool, bool, bool]:
+    """Extract BCP 47 language tag and subtitle flags from dot-separated suffix."""
+    if not suffix:
+        return None, False, False, False
+    forced = False
+    is_default = False
+    hearing_impaired = False
+    language: Optional[str] = None
+    for token in suffix.split("."):
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        lowered = cleaned.lower()
+        if lowered == "forced":
+            forced = True
+        elif lowered == "default":
+            is_default = True
+        elif lowered in ("sdh", "hi"):
+            hearing_impaired = True
+        elif language is None and BCP47_TAG_RE.match(cleaned):
+            language = cleaned
+    return language, forced, is_default, hearing_impaired
+
+
+def etag_matches(if_none_match: Optional[str], current_etag: str) -> bool:
+    """Evaluate weak ETag matching per RFC 9110 Section 8.8.3.2."""
+    if not if_none_match:
+        return False
+
+    def _opaque(tag: str) -> str:
+        t = tag.strip()
+        if t.startswith("W/") or t.startswith("w/"):
+            t = t[2:].strip()
+        return t
+
+    target = _opaque(current_etag)
+    for candidate in if_none_match.split(","):
+        stripped = candidate.strip()
+        if not stripped:
+            continue
+        if stripped == "*":
+            return True
+        if _opaque(stripped) == target:
+            return True
+    return False
 
 
 def is_within_root(root_real: str, candidate_path: str, allow_root: bool = False) -> bool:
@@ -175,6 +249,9 @@ class SubtitleEntry:
     language: Optional[str]
     fmt: str
     path: str
+    forced: bool = False
+    default: bool = False
+    hearing_impaired: bool = False
 
 
 @dataclass
@@ -184,6 +261,7 @@ class PlayableEntry:
     container: str
     label: str
     path: str
+    size_bytes: int
     subtitles: List[SubtitleEntry]
 
 
@@ -201,6 +279,7 @@ class MediaLibrary:
         if not os.path.isdir(root_dir):
             raise ValueError(f"Media directory does not exist: {root_dir}")
         self.root_real = os.path.realpath(root_dir)
+        self.provider_id = f"local-folder-{short_hash(self.root_real, length=12)}"
         self.items_by_id: Dict[str, Dict[str, Any]] = {}
         self.summaries_all: List[Dict[str, Any]] = []
         self.summaries_movies: List[Dict[str, Any]] = []
@@ -291,7 +370,7 @@ class MediaLibrary:
 
             suffix = sub_stem[len(video_stem) :].lstrip(".")
             fmt = SUBTITLE_EXTENSIONS[sub_ext]
-            language = suffix if suffix else None
+            language, forced, is_default, hearing_impaired = parse_subtitle_suffix(suffix)
             label = f"{suffix} ({fmt.upper()})" if suffix else f"Default ({fmt.upper()})"
             rel_posix = self._rel_posix(sub_path)
             sub_id = f"sub-{short_hash(rel_posix)}"
@@ -304,6 +383,9 @@ class MediaLibrary:
                     language=language,
                     fmt=fmt,
                     path=sub_path,
+                    forced=forced,
+                    default=is_default,
+                    hearing_impaired=hearing_impaired,
                 )
             )
         return matched
@@ -314,12 +396,17 @@ class MediaLibrary:
         playable_id = f"play-{short_hash(rel_posix)}"
         media_id = self._register_media_file("v", video_path)
         subtitles = self._find_subtitles(video_path)
+        try:
+            size_bytes = os.path.getsize(os.path.realpath(video_path))
+        except OSError:
+            size_bytes = 0
         self.playables[playable_id] = PlayableEntry(
             playable_id=playable_id,
             media_id=media_id,
             container=ext,
             label=f"Original ({ext.upper()})",
             path=video_path,
+            size_bytes=size_bytes,
             subtitles=subtitles,
         )
         return playable_id
@@ -330,22 +417,31 @@ class MediaLibrary:
         rel_posix = self._rel_posix(file_path)
         item_id = f"movie-{short_hash(rel_posix)}"
         playable_id = self._register_playable(file_path)
+        try:
+            updated_at = format_utc_timestamp(os.path.getmtime(os.path.realpath(file_path)))
+        except OSError:
+            updated_at = None
 
         summary: Dict[str, Any] = {
             "id": item_id,
             "title": title,
             "kind": "movie",
+            "posterAspect": "poster",
             "playableId": playable_id,
         }
         detail: Dict[str, Any] = {
             "id": item_id,
             "title": title,
             "kind": "movie",
+            "posterAspect": "poster",
             "playableId": playable_id,
         }
         if year is not None:
             summary["year"] = year
             detail["year"] = year
+        if updated_at is not None:
+            summary["updatedAt"] = updated_at
+            detail["updatedAt"] = updated_at
 
         self.items_by_id[item_id] = detail
         self.summaries_all.append(summary)
@@ -426,20 +522,33 @@ class MediaLibrary:
                 }
             )
 
+        mtimes: List[float] = []
+        for fpath in video_files:
+            try:
+                mtimes.append(os.path.getmtime(os.path.realpath(fpath)))
+            except OSError:
+                pass
+        updated_at = format_utc_timestamp(max(mtimes)) if mtimes else None
+
         summary: Dict[str, Any] = {
             "id": item_id,
             "title": title,
             "kind": "series",
+            "posterAspect": "poster",
         }
         detail: Dict[str, Any] = {
             "id": item_id,
             "title": title,
             "kind": "series",
+            "posterAspect": "poster",
             "seasons": seasons,
         }
         if year is not None:
             summary["year"] = year
             detail["year"] = year
+        if updated_at is not None:
+            summary["updatedAt"] = updated_at
+            detail["updatedAt"] = updated_at
 
         self.items_by_id[item_id] = detail
         self.summaries_all.append(summary)
@@ -459,11 +568,16 @@ class MediaLibrary:
         if not query or not query.strip():
             return source
 
-        needle = query.strip().lower()
+        tokens = query.strip().lower().split()
+        if not tokens:
+            return source
         return [
             item
             for item in source
-            if needle in self.search_corpus.get(item["id"], item["title"].lower())
+            if all(
+                tok in self.search_corpus.get(item["id"], item["title"].lower())
+                for tok in tokens
+            )
         ]
 
     def resolve_media_file(self, media_id: str) -> Tuple[Optional[MediaFileEntry], bool]:
@@ -527,12 +641,32 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
         payload: Dict[str, Any],
         extra_headers: Optional[Dict[str, str]] = None,
         head_only: bool = False,
+        cacheable: bool = False,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if cacheable and status == HTTPStatus.OK:
+            etag = f'W/"{hashlib.sha256(body).hexdigest()[:16]}"'
+            if etag_matches(self.headers.get("If-None-Match"), etag):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Vary", "Accept-Language")
+                self.send_header("Cache-Control", "private, no-cache")
+                if extra_headers:
+                    for key, value in extra_headers.items():
+                        self.send_header(key, value)
+                self.end_headers()
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Language")
+            self.send_header("Cache-Control", "private, no-cache")
+        else:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
         if extra_headers:
             for key, value in extra_headers.items():
                 self.send_header(key, value)
@@ -558,6 +692,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
         expected = self.server.token
         if expected is None:
             return True
+        auth_details = {"auth": {"type": "bearer"}}
         auth_header = self.headers.get("Authorization", "")
         parts = auth_header.split(" ", 1)
         if len(parts) != 2 or parts[0].lower() != "bearer":
@@ -565,6 +700,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.UNAUTHORIZED,
                 "UNAUTHORIZED",
                 "Missing or invalid Bearer token.",
+                details=auth_details,
                 extra_headers={"WWW-Authenticate": "Bearer"},
                 head_only=head_only,
             )
@@ -575,6 +711,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.UNAUTHORIZED,
                 "UNAUTHORIZED",
                 "Missing or invalid Bearer token.",
+                details=auth_details,
                 extra_headers={"WWW-Authenticate": "Bearer"},
                 head_only=head_only,
             )
@@ -652,7 +789,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
                     head_only=head_only,
                 )
                 return
-            query_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            query_params = parse_rfc3986_query(parsed.query)
             self._handle_catalog(catalog_id, query_params, head_only=head_only)
             return
 
@@ -705,7 +842,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
     def _handle_manifest(self, head_only: bool) -> None:
         auth_descriptor = {"type": "none"} if self.server.token is None else {"type": "bearer"}
         payload: Dict[str, Any] = {
-            "id": "local-folder-provider",
+            "id": self.server.library.provider_id,
             "name": self.server.provider_name,
             "version": SERVER_VERSION,
             "apiVersion": API_VERSION,
@@ -733,7 +870,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
                 },
             ],
         }
-        self._send_json(HTTPStatus.OK, payload, head_only=head_only)
+        self._send_json(HTTPStatus.OK, payload, head_only=head_only, cacheable=True)
 
     def _handle_catalog(
         self, catalog_id: str, query_params: Dict[str, List[str]], head_only: bool
@@ -768,6 +905,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_REQUEST,
                     "BAD_REQUEST",
                     "Query parameter 'cursor' is malformed.",
+                    details={"reason": "INVALID_CURSOR"},
                     head_only=head_only,
                 )
                 return
@@ -791,10 +929,10 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
 
         payload: Dict[str, Any] = {
             "items": page_items,
-            "nextCursor": next_cursor,
+            "nextCursor": next_cursor if next_cursor else None,
             "totalCount": total_count,
         }
-        self._send_json(HTTPStatus.OK, payload, head_only=head_only)
+        self._send_json(HTTPStatus.OK, payload, head_only=head_only, cacheable=True)
 
     def _handle_meta(self, item_id: str, head_only: bool) -> None:
         detail = self.server.library.items_by_id.get(item_id)
@@ -807,7 +945,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return
-        self._send_json(HTTPStatus.OK, detail, head_only=head_only)
+        self._send_json(HTTPStatus.OK, detail, head_only=head_only, cacheable=True)
 
     def _handle_streams(self, playable_id: str, head_only: bool) -> None:
         playable = self.server.library.playables.get(playable_id)
@@ -821,6 +959,29 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        media_entry, is_safe = self.server.library.resolve_media_file(playable.media_id)
+        if media_entry is None or not is_safe:
+            self._send_error_json(
+                HTTPStatus.NOT_FOUND,
+                "NOT_FOUND",
+                "No playable streams available.",
+                details={"playableId": playable_id},
+                head_only=head_only,
+            )
+            return
+
+        try:
+            size_bytes = os.path.getsize(os.path.realpath(media_entry.path))
+        except OSError:
+            self._send_error_json(
+                HTTPStatus.NOT_FOUND,
+                "NOT_FOUND",
+                "No playable streams available.",
+                details={"playableId": playable_id},
+                head_only=head_only,
+            )
+            return
+
         base_url = self._base_url()
         auth_headers = self._auth_headers()
 
@@ -829,6 +990,7 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
             "label": playable.label,
             "url": f"{base_url}/media/{playable.media_id}",
             "container": playable.container,
+            "sizeBytes": size_bytes,
         }
         if auth_headers is not None:
             stream_obj["headers"] = dict(auth_headers)
@@ -844,12 +1006,29 @@ class ProviderRequestHandler(BaseHTTPRequestHandler):
                 }
                 if sub.language:
                     sub_obj["language"] = sub.language
+                if sub.forced:
+                    sub_obj["forced"] = True
+                if sub.default:
+                    sub_obj["default"] = True
+                if sub.hearing_impaired:
+                    sub_obj["hearingImpaired"] = True
                 if auth_headers is not None:
                     sub_obj["headers"] = dict(auth_headers)
                 subtitles_list.append(sub_obj)
             stream_obj["subtitles"] = subtitles_list
 
-        self._send_json(HTTPStatus.OK, {"streams": [stream_obj]}, head_only=head_only)
+        streams = [stream_obj]
+        if not streams:
+            self._send_error_json(
+                HTTPStatus.NOT_FOUND,
+                "NOT_FOUND",
+                "No playable streams available.",
+                details={"playableId": playable_id},
+                head_only=head_only,
+            )
+            return
+
+        self._send_json(HTTPStatus.OK, {"streams": streams}, head_only=head_only, cacheable=False)
 
     def _handle_media(self, media_id: str, head_only: bool) -> None:
         entry, is_safe = self.server.library.resolve_media_file(media_id)

@@ -97,7 +97,23 @@ class LocalProviderConformanceTests(unittest.TestCase):
         (cls.media_dir / "Inception (2010).en.srt").write_text(cls.srt_text, encoding="utf-8")
         (cls.media_dir / "Inception (2010).zh-Hans.vtt").write_text(cls.vtt_text, encoding="utf-8")
         (cls.media_dir / "Big Buck Bunny.mkv").write_bytes(b"MKV-PLACEHOLDER-DATA-0123456789")
+        (cls.media_dir / "Big Buck Bunny.zh-Hans.forced.srt").write_text(
+            cls.srt_text, encoding="utf-8"
+        )
+        (cls.media_dir / "Big Buck Bunny.en.default.sdh.vtt").write_text(
+            cls.vtt_text, encoding="utf-8"
+        )
+        (cls.media_dir / "Big Buck Bunny.ja.hi.ass").write_text(
+            "[Script Info]\nTitle: Test\n", encoding="utf-8"
+        )
+        (cls.media_dir / "Big Buck Bunny.commentary.ssa").write_text(
+            "[Script Info]\nTitle: Commentary\n", encoding="utf-8"
+        )
+        (cls.media_dir / "Big Buck Bunny.director_cut.srt").write_text(
+            cls.srt_text, encoding="utf-8"
+        )
         (cls.media_dir / "Sintel (2010).mp4").write_bytes(b"MP4-SINTEL-DATA-9876543210")
+        (cls.media_dir / "C++ Talks (2024).mp4").write_bytes(b"MP4-CPP-DATA-00112233")
 
         # Synthetic series fixture.
         series_season = cls.media_dir / "Planet Earth" / "Season 1"
@@ -464,6 +480,226 @@ class LocalProviderConformanceTests(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_manifest_id_instance_uniqueness_and_stability(self) -> None:
+        _, manifest_a = self._get_json("/v1/manifest")
+        self.assertRegex(manifest_a["id"], r"^local-folder-[0-9a-f]{12}$")
+
+        # Second server pointing to a distinct directory must produce a distinct manifest.id.
+        with tempfile.TemporaryDirectory(prefix="beamfeed_instance_b_") as dir_b:
+            (Path(dir_b) / "Sample.mp4").write_bytes(b"SAMPLE-BYTES")
+            port_b = find_free_port()
+            proc_b = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(SERVER_SCRIPT),
+                    "--dir",
+                    dir_b,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port_b),
+                    "--no-auth",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                wait_for_server("127.0.0.1", port_b)
+                status_b, _, body_b = http_request("127.0.0.1", port_b, "GET", "/v1/manifest")
+                self.assertEqual(status_b, 200)
+                manifest_b = json.loads(body_b.decode("utf-8"))
+                self.assertRegex(manifest_b["id"], r"^local-folder-[0-9a-f]{12}$")
+                self.assertNotEqual(manifest_a["id"], manifest_b["id"])
+            finally:
+                proc_b.terminate()
+                try:
+                    proc_b.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc_b.kill()
+                    proc_b.wait(timeout=5)
+                if proc_b.stdout:
+                    proc_b.stdout.close()
+                if proc_b.stderr:
+                    proc_b.stderr.close()
+
+    def test_401_bootstrap_details_auth(self) -> None:
+        for req_headers in ({}, {"Authorization": "Bearer wrong-token"}):
+            status, payload = self._get_json("/v1/manifest", headers=req_headers)
+            self.assertEqual(status, 401)
+            self.assertEqual(payload["error"]["code"], "UNAUTHORIZED")
+            details = payload["error"].get("details")
+            self.assertIsInstance(details, dict)
+            self.assertEqual(details.get("auth"), {"type": "bearer"})
+
+    def test_etag_conditional_304_and_streams_no_store(self) -> None:
+        _, movie_res = self._get_json("/v1/catalog/movies?q=Inception")
+        movie_item = movie_res["items"][0]
+        cacheable_paths = [
+            "/v1/manifest",
+            "/v1/catalog/all?limit=2",
+            f"/v1/meta/{movie_item['id']}",
+        ]
+        for path in cacheable_paths:
+            status, headers, body = http_request(
+                self.host, self.port, "GET", path, headers=self._auth_headers()
+            )
+            self.assertEqual(status, 200, f"Expected 200 for {path}")
+            self.assertTrue(body)
+            etag = headers.get("etag", "")
+            self.assertTrue(etag.startswith('W/"') and etag.endswith('"'), f"Expected weak ETag on {path}")
+            self.assertEqual(headers.get("vary"), "Accept-Language")
+
+            cond_headers = dict(self._auth_headers())
+            cond_headers["If-None-Match"] = etag
+            status_304, headers_304, body_304 = http_request(
+                self.host, self.port, "GET", path, headers=cond_headers
+            )
+            self.assertEqual(status_304, 304, f"Expected 304 for matching ETag on {path}")
+            self.assertEqual(body_304, b"")
+            self.assertEqual(headers_304.get("etag"), etag)
+
+            mismatch_headers = dict(self._auth_headers())
+            mismatch_headers["If-None-Match"] = 'W/"0000000000000000"'
+            status_200, _, body_200 = http_request(
+                self.host, self.port, "GET", path, headers=mismatch_headers
+            )
+            self.assertEqual(status_200, 200)
+            self.assertTrue(body_200)
+
+        # /v1/streams MUST return Cache-Control: no-store and no ETag.
+        stream_path = f"/v1/streams/{movie_item['playableId']}"
+        status_s, headers_s, _ = http_request(
+            self.host, self.port, "GET", stream_path, headers=self._auth_headers()
+        )
+        self.assertEqual(status_s, 200)
+        self.assertIn("no-store", headers_s.get("cache-control", "").lower())
+        self.assertNotIn("etag", headers_s)
+
+        # When underlying media file disappears after scan, /v1/streams returns 404 (never empty streams list).
+        with tempfile.TemporaryDirectory(prefix="beamfeed_vanish_") as vanish_dir:
+            vanish_file = Path(vanish_dir) / "Vanish.mp4"
+            vanish_file.write_bytes(b"VANISH-DATA")
+            port_v = find_free_port()
+            proc_v = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(SERVER_SCRIPT),
+                    "--dir",
+                    vanish_dir,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port_v),
+                    "--no-auth",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                wait_for_server("127.0.0.1", port_v)
+                _, _, cat_body = http_request("127.0.0.1", port_v, "GET", "/v1/catalog/movies")
+                playable_id = json.loads(cat_body.decode("utf-8"))["items"][0]["playableId"]
+                vanish_file.unlink()
+                status_gone, _, gone_body = http_request(
+                    "127.0.0.1", port_v, "GET", f"/v1/streams/{playable_id}"
+                )
+                self.assertEqual(status_gone, 404)
+                self.assertEqual(json.loads(gone_body.decode("utf-8"))["error"]["code"], "NOT_FOUND")
+            finally:
+                proc_v.terminate()
+                try:
+                    proc_v.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc_v.kill()
+                    proc_v.wait(timeout=5)
+                if proc_v.stdout:
+                    proc_v.stdout.close()
+                if proc_v.stderr:
+                    proc_v.stderr.close()
+
+    def test_subtitle_bcp47_and_flags_parsing(self) -> None:
+        _, search_res = self._get_json("/v1/catalog/movies?q=Big%20Buck")
+        self.assertEqual(search_res["totalCount"], 1)
+        playable_id = search_res["items"][0]["playableId"]
+        status, stream_res = self._get_json(f"/v1/streams/{playable_id}")
+        self.assertEqual(status, 200)
+        subs = stream_res["streams"][0].get("subtitles", [])
+        self.assertEqual(len(subs), 5)
+
+        by_label = {sub["label"]: sub for sub in subs}
+
+        zh_forced = by_label["zh-Hans.forced (SRT)"]
+        self.assertEqual(zh_forced.get("language"), "zh-Hans")
+        self.assertIs(zh_forced.get("forced"), True)
+        self.assertFalse(zh_forced.get("default"))
+        self.assertFalse(zh_forced.get("hearingImpaired"))
+
+        en_def_sdh = by_label["en.default.sdh (VTT)"]
+        self.assertEqual(en_def_sdh.get("language"), "en")
+        self.assertIs(en_def_sdh.get("default"), True)
+        self.assertIs(en_def_sdh.get("hearingImpaired"), True)
+        self.assertFalse(en_def_sdh.get("forced"))
+
+        ja_hi = by_label["ja.hi (ASS)"]
+        self.assertEqual(ja_hi.get("language"), "ja")
+        self.assertIs(ja_hi.get("hearingImpaired"), True)
+
+        # Negative cases: non-BCP-47 suffixes must not populate language.
+        commentary = by_label["commentary (SSA)"]
+        self.assertNotIn("language", commentary)
+        self.assertFalse(commentary.get("forced"))
+
+        director_cut = by_label["director_cut (SRT)"]
+        self.assertNotIn("language", director_cut)
+
+    def test_whitespace_tokenized_search_and_rfc3986_encoding(self) -> None:
+        # Multi-token case-insensitive AND search across title and episode titles.
+        status, hit = self._get_json("/v1/catalog/_search?q=planet%20POLE")
+        self.assertEqual(status, 200)
+        self.assertEqual(hit["totalCount"], 1)
+        self.assertEqual(hit["items"][0]["title"], "Planet Earth")
+
+        # Non-matching second token must return empty results.
+        status, miss = self._get_json("/v1/catalog/_search?q=planet%202010")
+        self.assertEqual(status, 200)
+        self.assertEqual(miss["totalCount"], 0)
+        self.assertEqual(miss["items"], [])
+        self.assertIsNone(miss.get("nextCursor"))
+
+        # RFC 3986: literal '+' and '%2B' stay '+', not decoded to space.
+        for encoded_q in ("C++%20Talks", "C%2B%2B%20Talks"):
+            status, cpp_res = self._get_json(f"/v1/catalog/_search?q={encoded_q}")
+            self.assertEqual(status, 200)
+            self.assertEqual(cpp_res["totalCount"], 1)
+            self.assertEqual(cpp_res["items"][0]["title"], "C++ Talks")
+
+    def test_p1_metadata_fields_and_cursor_boundaries(self) -> None:
+        iso_utc_re = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+        status, page = self._get_json("/v1/catalog/movies?limit=100")
+        self.assertEqual(status, 200)
+        # Final page must never emit an empty string nextCursor.
+        self.assertNotEqual(page.get("nextCursor"), "")
+        self.assertIsNone(page.get("nextCursor"))
+
+        inception = next(item for item in page["items"] if item["title"] == "Inception")
+        self.assertEqual(inception.get("posterAspect"), "poster")
+        self.assertRegex(inception.get("updatedAt", ""), iso_utc_re)
+
+        _, meta = self._get_json(f"/v1/meta/{inception['id']}")
+        self.assertEqual(meta.get("posterAspect"), "poster")
+        self.assertRegex(meta.get("updatedAt", ""), iso_utc_re)
+
+        _, stream_res = self._get_json(f"/v1/streams/{meta['playableId']}")
+        stream = stream_res["streams"][0]
+        self.assertEqual(stream.get("sizeBytes"), len(self.movie_bytes))
+
+        # Invalid cursor returns 400 with machine-readable details.reason.
+        status_bad, err_bad = self._get_json("/v1/catalog/all?cursor=!!!invalid!!!")
+        self.assertEqual(status_bad, 400)
+        self.assertEqual(err_bad["error"].get("details", {}).get("reason"), "INVALID_CURSOR")
+
 
 class OpenAPISpecValidationTests(unittest.TestCase):
     def test_openapi_v1_contains_required_routes_and_schemas(self) -> None:
@@ -496,6 +732,9 @@ class OpenAPISpecValidationTests(unittest.TestCase):
             "StreamOption",
             "SubtitleTrack",
             "TimeRange",
+            "ExternalIds",
+            "PosterAspect",
+            "DynamicRange",
             "ErrorEnvelope",
         ]
         for schema in required_schemas:
@@ -511,10 +750,29 @@ class OpenAPISpecValidationTests(unittest.TestCase):
             "outro",
             "playableId",
             "apiVersion",
+            "externalIds",
+            "updatedAt",
+            "addedAt",
+            "posterAspect",
+            "airDate",
+            "sizeBytes",
+            "dynamicRange",
+            "fps",
+            "forced",
+            "default",
+            "hearingImpaired",
         ]
         for field in required_fields:
             pattern = rf"(?m)^\s+{re.escape(field)}:\s*"
             self.assertRegex(raw, pattern, f"Missing OpenAPI field: {field}")
+
+        # Verify P0/P1 OpenAPI 3.1 contract constraints directly in raw YAML.
+        self.assertRegex(raw, r"(?m)^\s+minItems:\s*1\s*$")
+        self.assertRegex(raw, r"(?m)^\s+minimum:\s*0\s*$")
+        self.assertRegex(raw, r"(?m)^\s+maximum:\s*10\s*$")
+        self.assertGreaterEqual(len(re.findall(r'(?m)^\s+"4XX":\s*$', raw)), 4)
+        self.assertGreaterEqual(len(re.findall(r'(?m)^\s+"5XX":\s*$', raw)), 4)
+        self.assertIn("Non-Goals", raw)
 
         # If PyYAML is installed in the test environment, perform full YAML parsing as well.
         try:
@@ -525,6 +783,43 @@ class OpenAPISpecValidationTests(unittest.TestCase):
             doc = yaml.safe_load(raw)
             self.assertEqual(doc["openapi"], "3.1.0")
             self.assertEqual(set(doc["paths"].keys()), set(required_paths))
+
+            for route in required_paths:
+                responses = doc["paths"][route]["get"]["responses"]
+                self.assertIn("4XX", responses, f"{route} missing 4XX response")
+                self.assertIn("5XX", responses, f"{route} missing 5XX response")
+
+            schemas = doc["components"]["schemas"]
+            self.assertEqual(schemas["StreamListResponse"]["properties"]["streams"]["minItems"], 1)
+            for media_schema in ("MediaSummary", "MediaDetail"):
+                rating_prop = schemas[media_schema]["properties"]["rating"]
+                self.assertEqual(rating_prop["minimum"], 0)
+                self.assertEqual(rating_prop["maximum"], 10)
+                self.assertIn("externalIds", schemas[media_schema]["properties"])
+                self.assertIn("updatedAt", schemas[media_schema]["properties"])
+                self.assertIn("addedAt", schemas[media_schema]["properties"])
+                self.assertIn("posterAspect", schemas[media_schema]["properties"])
+
+            self.assertEqual(
+                set(schemas["ExternalIds"]["properties"].keys()),
+                {"tmdb", "imdb", "tvdb", "douban", "bgm"},
+            )
+            self.assertEqual(
+                set(schemas["DynamicRange"]["enum"]),
+                {"sdr", "hdr10", "hdr10plus", "dovi", "hlg"},
+            )
+            self.assertEqual(
+                set(schemas["PosterAspect"]["enum"]),
+                {"poster", "landscape", "square"},
+            )
+            self.assertIn("airDate", schemas["Episode"]["properties"])
+            stream_props = schemas["StreamOption"]["properties"]
+            self.assertEqual(stream_props["sizeBytes"]["minimum"], 0)
+            self.assertIn("dynamicRange", stream_props)
+            self.assertEqual(stream_props["fps"]["exclusiveMinimum"], 0)
+            sub_props = schemas["SubtitleTrack"]["properties"]
+            for flag in ("forced", "default", "hearingImpaired"):
+                self.assertEqual(sub_props[flag]["type"], "boolean")
 
 
 if __name__ == "__main__":

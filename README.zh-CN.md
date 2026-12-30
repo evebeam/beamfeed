@@ -6,11 +6,19 @@
 
 ## 核心设计原则
 
-1. **4 端点只读冻结边界**：`v1` 协议仅定义 4 个无状态 `GET` 端点（`GET /v1/manifest`、`GET /v1/catalog/{catalogId}`、`GET /v1/meta/{itemId}`、`GET /v1/streams/{playableId}`），不引入写操作、服务端会话状态或远程脚本执行。
-2. **双层 `headers` 直连免代理**：`StreamOption.headers` 与 `SubtitleTrack.headers` 独立携带请求头，客户端直接拉取受保护的媒体流与外挂字幕，无需服务端中转代理。
-3. **原生 `intro`/`outro` 跳过段与 `expiresAt` 刷新提示**：播放流支持声明片头/片尾跳过区间（`TimeRange`）及动态直链过期时间（`expiresAt`），客户端据此提供跳过交互，并在过期、遇到 `403` 或恢复播放时自动重新请求 `/v1/streams/{playableId}` 刷新直链。
-4. **RFC 3986 `#token=` 单 URL 快捷连接**：接入凭据仅通过 URL Fragment（`http(s)://host[:port]#token=...`）传递，不随 HTTP 请求发送；客户端解析后立即剥离 `#fragment` 并将凭据仅保存在系统安全凭据库中。
-5. **稳定 ID 与动态流解耦**：目录条目的 `id` 与可播放资源 `playableId` 保持长期稳定，用于收藏、播放进度与跨端关联；真实流地址仅在起播时动态解析。
+1. **4 端点只读冻结边界**：`v1` 协议仅定义 4 个无状态 `GET` 端点（`GET /v1/manifest`、`GET /v1/catalog/{catalogId}`、`GET /v1/meta/{itemId}`、`GET /v1/streams/{playableId}`）；客户端忽略未知可选字段，并对所有可选字段同时容忍省略与 `null`。
+2. **4 作用域凭据隔离与双层 `headers`**：严格隔离 API、图片、媒体流与外挂字幕 4 个凭据作用域，严禁跨源继承；`StreamOption.headers` 与 `SubtitleTrack.headers` 独立声明请求头，客户端直接拉取受保护流与字幕，无需服务端中转代理。
+3. **原生 `intro`/`outro` 跳过段、`expiresAt` 刷新与 HTTP `Range`（`206`）**：单文件媒体流支持 HTTP Byte `Range`（`206 Partial Content`），`/v1/streams/{playableId}` 返回 `Cache-Control: no-store`，元数据端点支持可选 `ETag` / `Vary: Accept-Language` / `304 Not Modified`。
+4. **RFC 3986 `#token=` 单 URL 快捷连接**：接入凭据仅通过 URL Fragment（`http(s)://host[:port]#token=...`）以 RFC 3986 百分号编码传递，不随 HTTP 请求发送；客户端解析后立即剥离 `#fragment` 并将凭据仅保存在系统安全凭据库中。
+5. **稳定 ID 与动态流解耦**：实例级 `manifest.id`、同源唯一 `itemId`、时间线级 `playableId` 及跨刷新稳定的流/字幕 `id` 保持稳定，真实流地址按需动态解析。
+
+## 非目标（Non-Goals）
+
+BeamFeed v1 明确不包含以下能力：
+- 写操作、收藏修改、播放进度回写或用户状态同步；
+- 服务端转码会话管理或有状态播放会话；
+- 复杂查询语言或自定义过滤 DSL；
+- OAuth2 授权流、DRM 密钥交换、远程脚本/插件运行时、弹幕协议或强制服务端媒体探轨。
 
 ## 协议文档
 
@@ -24,14 +32,14 @@
 
 | 方法与路径 | 用途 |
 | --- | --- |
-| `GET /v1/manifest` | 获取服务元信息、鉴权模式、目录列表与可选聚合搜索目录 `searchCatalogId` |
-| `GET /v1/catalog/{catalogId}` | 游标分页浏览目录（`cursor`、`limit`）与关键字搜索（`q`） |
-| `GET /v1/meta/{itemId}` | 获取电影、单视频或分季剧集的完整元数据 |
-| `GET /v1/streams/{playableId}` | 解析直连媒体流、请求头、外挂字幕、`expiresAt` 与 `intro`/`outro` 时间段 |
+| `GET /v1/manifest` | 获取实例元信息、鉴权模式（`401` 附 `details.auth` 引导）、目录列表与可选 `searchCatalogId` |
+| `GET /v1/catalog/{catalogId}` | 游标分页浏览目录（`cursor`、`limit`）与 RFC 3986 关键字搜索（`q`） |
+| `GET /v1/meta/{itemId}` | 获取电影、单视频或分季剧集的完整元数据（含可选 `externalIds`、`airDate`、`posterAspect`、`updatedAt`） |
+| `GET /v1/streams/{playableId}` | 解析直连媒体流（`Cache-Control: no-store`）、`sizeBytes`/`dynamicRange`/`fps`、隔离请求头、外挂字幕、`expiresAt` 与 `intro`/`outro` 时间段 |
 
 ## 快速开始
 
-仓库内置纯 Python 3 标准库、零外部依赖的本地目录示范服务端（[examples/local-folder-provider/server.py](examples/local-folder-provider/server.py)），支持 HTTP `Range` 断点续传、同目录同名外挂字幕（`.srt`、`.ass`、`.ssa`、`.vtt`）自动匹配与 Bearer Token 鉴权。
+仓库内置纯 Python 3 标准库、零外部依赖的本地目录示范服务端（[examples/local-folder-provider/server.py](examples/local-folder-provider/server.py)），支持实例唯一 `manifest.id`、HTTP `Range`（`206`）断点续传、`ETag`/`304` 条件缓存、BCP 47 与 `.forced`/`.default`/`.sdh`/`.hi` 外挂字幕识别以及带 `401` `details.auth` 引导的 Bearer 鉴权。
 
 一条命令启动本地目录示范 Provider：
 

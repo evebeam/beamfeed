@@ -4,10 +4,16 @@ info:
   version: "1.0.0"
   summary: Lightweight read-only HTTP JSON media feed specification for personal and self-hosted media libraries.
   description: >
-    BeamFeed v1 defines a frozen, stateless, read-only 4-endpoint
-    HTTP JSON contract for exposing personal media catalogs (with optional aggregated
-    searchCatalogId), metadata, direct media streams (with per-stream and per-subtitle
-    headers plus optional expiresAt), external subtitles, and optional intro/outro markers.
+    BeamFeed v1 defines a frozen, stateless, read-only 4-endpoint HTTP JSON contract
+    for exposing personal media catalogs (with optional aggregated searchCatalogId),
+    metadata, direct media streams (with four-scope credential isolation, per-stream
+    and per-subtitle headers, Cache-Control: no-store, mandatory HTTP Range 206 for
+    single-file streams, and optional expiresAt), external subtitles, and optional
+    intro/outro markers. Under apiVersion "1", clients MUST ignore unknown optional
+    fields and tolerate both omission and null for all optional fields.
+    Non-Goals: write mutations or playback state sync, server-side transcoding
+    sessions, complex query DSLs, OAuth2 flows, DRM key exchange, remote scripting
+    or plugin runtimes, danmaku feeds, and mandatory server-side media probing.
   license:
     name: MIT
     url: https://github.com/evebeam/beamfeed/blob/main/LICENSE
@@ -16,7 +22,7 @@ externalDocs:
   url: https://github.com/evebeam/beamfeed
 servers:
   - url: https://media.example.com
-    description: User-configured provider base URL
+    description: User-configured provider base URL (absolute http:// or https:// only)
 security:
   - {}
   - BearerAuth: []
@@ -26,18 +32,41 @@ paths:
     get:
       operationId: getManifest
       summary: Fetch provider manifest and catalog descriptors
+      parameters:
+        - $ref: "#/components/parameters/AcceptLanguageHeader"
+        - $ref: "#/components/parameters/IfNoneMatchHeader"
       responses:
         "200":
           description: Provider manifest
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Vary:
+              $ref: "#/components/headers/VaryAcceptLanguage"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProviderManifest"
+        "304":
+          description: Not Modified (ETag matched If-None-Match)
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Vary:
+              $ref: "#/components/headers/VaryAcceptLanguage"
         "401":
-          $ref: "#/components/responses/ErrorResponse"
+          description: Missing or invalid credentials; error.details.auth SHOULD include AuthDescriptor for bootstrap discovery
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
         "403":
           $ref: "#/components/responses/ErrorResponse"
+        "4XX":
+          $ref: "#/components/responses/ErrorResponse"
         "500":
+          $ref: "#/components/responses/ErrorResponse"
+        "5XX":
           $ref: "#/components/responses/ErrorResponse"
   /v1/catalog/{catalogId}:
     get:
@@ -47,14 +76,15 @@ paths:
         - name: catalogId
           in: path
           required: true
-          description: Catalog identifier declared in manifest.catalogs[].id or manifest.searchCatalogId
+          description: Catalog identifier declared in manifest.catalogs[].id or manifest.searchCatalogId. Recommended URL-path-safe pattern ^[A-Za-z0-9._~-]+$ (max 256 chars; no /, \, ?, #, or control chars).
           schema:
             type: string
             minLength: 1
+            maxLength: 256
         - name: q
           in: query
           required: false
-          description: Optional search keyword
+          description: Optional RFC 3986 percent-encoded search keyword (%20 for space; literal + is not decoded to space)
           schema:
             type: string
         - name: cursor
@@ -63,6 +93,7 @@ paths:
           description: Opaque pagination cursor from a previous page
           schema:
             type: string
+            minLength: 1
         - name: limit
           in: query
           required: false
@@ -72,13 +103,27 @@ paths:
             minimum: 1
             maximum: 100
             default: 20
+        - $ref: "#/components/parameters/AcceptLanguageHeader"
+        - $ref: "#/components/parameters/IfNoneMatchHeader"
       responses:
         "200":
           description: Paginated catalog items
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Vary:
+              $ref: "#/components/headers/VaryAcceptLanguage"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/CatalogPage"
+        "304":
+          description: Not Modified (ETag matched If-None-Match)
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Vary:
+              $ref: "#/components/headers/VaryAcceptLanguage"
         "400":
           $ref: "#/components/responses/ErrorResponse"
         "401":
@@ -86,8 +131,14 @@ paths:
         "404":
           $ref: "#/components/responses/ErrorResponse"
         "429":
+          $ref: "#/components/responses/RetryableErrorResponse"
+        "4XX":
           $ref: "#/components/responses/ErrorResponse"
         "500":
+          $ref: "#/components/responses/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/RetryableErrorResponse"
+        "5XX":
           $ref: "#/components/responses/ErrorResponse"
   /v1/meta/{itemId}:
     get:
@@ -97,38 +148,73 @@ paths:
         - name: itemId
           in: path
           required: true
-          description: Media item identifier
+          description: Provider-unique media item identifier. Recommended URL-path-safe pattern ^[A-Za-z0-9._~-]+$ (max 256 chars; no /, \, ?, #, or control chars).
           schema:
             type: string
             minLength: 1
+            maxLength: 256
+        - $ref: "#/components/parameters/AcceptLanguageHeader"
+        - $ref: "#/components/parameters/IfNoneMatchHeader"
       responses:
         "200":
           description: Detailed media metadata
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Vary:
+              $ref: "#/components/headers/VaryAcceptLanguage"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/MediaDetail"
+        "304":
+          description: Not Modified (ETag matched If-None-Match)
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Vary:
+              $ref: "#/components/headers/VaryAcceptLanguage"
         "401":
           $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RetryableErrorResponse"
+        "4XX":
+          $ref: "#/components/responses/ErrorResponse"
         "500":
+          $ref: "#/components/responses/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/RetryableErrorResponse"
+        "5XX":
           $ref: "#/components/responses/ErrorResponse"
   /v1/streams/{playableId}:
     get:
       operationId: getStreams
       summary: Resolve direct stream options for a playable media resource
+      description: >
+        Returns one or more direct stream options for a single playback timeline.
+        Responses MUST include Cache-Control: no-store. Single-file stream URLs
+        MUST support HTTP byte Range requests (206 Partial Content).
       parameters:
         - name: playableId
           in: path
           required: true
-          description: Playable resource identifier from MediaSummary, MediaDetail, or Episode
+          description: Timeline-scoped playable resource identifier from MediaSummary, MediaDetail, or Episode. Recommended URL-path-safe pattern ^[A-Za-z0-9._~-]+$ (max 256 chars; no /, \, ?, #, or control chars).
           schema:
             type: string
             minLength: 1
+            maxLength: 256
       responses:
         "200":
-          description: Available stream options
+          description: Available stream options (non-empty list)
+          headers:
+            Cache-Control:
+              description: MUST include no-store
+              required: true
+              schema:
+                type: string
+                example: no-store
           content:
             application/json:
               schema:
@@ -137,7 +223,15 @@ paths:
           $ref: "#/components/responses/ErrorResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RetryableErrorResponse"
+        "4XX":
+          $ref: "#/components/responses/ErrorResponse"
         "500":
+          $ref: "#/components/responses/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/RetryableErrorResponse"
+        "5XX":
           $ref: "#/components/responses/ErrorResponse"
 components:
   securitySchemes:
@@ -148,9 +242,47 @@ components:
       type: apiKey
       in: header
       name: X-API-Key
+  parameters:
+    AcceptLanguageHeader:
+      name: Accept-Language
+      in: header
+      required: false
+      description: Optional standard HTTP language preference for localized metadata
+      schema:
+        type: string
+    IfNoneMatchHeader:
+      name: If-None-Match
+      in: header
+      required: false
+      description: Optional ETag validator for conditional 304 Not Modified responses
+      schema:
+        type: string
+  headers:
+    ETag:
+      description: Optional entity tag for conditional caching
+      schema:
+        type: string
+    VaryAcceptLanguage:
+      description: Optional Vary header when responses vary by Accept-Language
+      schema:
+        type: string
+        example: Accept-Language
+    RetryAfter:
+      description: Standard HTTP Retry-After backoff header (delay-seconds or HTTP-date)
+      schema:
+        type: string
   responses:
     ErrorResponse:
       description: Standard error payload
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    RetryableErrorResponse:
+      description: Retryable error payload (429 RATE_LIMITED or 503 UNAVAILABLE)
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
       content:
         application/json:
           schema:
@@ -169,6 +301,34 @@ components:
         - series
         - video
         - mixed
+    PosterAspect:
+      type: string
+      enum:
+        - poster
+        - landscape
+        - square
+    DynamicRange:
+      type: string
+      enum:
+        - sdr
+        - hdr10
+        - hdr10plus
+        - dovi
+        - hlg
+    ExternalIds:
+      type: object
+      description: Optional external catalog cross-reference identifiers
+      properties:
+        tmdb:
+          type: string
+        imdb:
+          type: string
+        tvdb:
+          type: string
+        douban:
+          type: string
+        bgm:
+          type: string
     AuthDescriptor:
       type: object
       required:
@@ -182,7 +342,7 @@ components:
             - header
         headerName:
           type: string
-          description: Custom header name when type is "header"
+          description: Custom header name when type is "header"; defaults to X-API-Key when omitted
     CatalogDescriptor:
       type: object
       required:
@@ -192,6 +352,8 @@ components:
       properties:
         id:
           type: string
+          minLength: 1
+          maxLength: 256
         name:
           type: string
         kind:
@@ -210,6 +372,8 @@ components:
       properties:
         id:
           type: string
+          minLength: 1
+          description: Stable, instance-unique identifier for this server deployment
         name:
           type: string
         version:
@@ -220,13 +384,15 @@ components:
         description:
           type: string
         auth:
+          description: Authentication descriptor; omission is equivalent to {"type":"none"}
           $ref: "#/components/schemas/AuthDescriptor"
         searchCatalogId:
           type:
             - string
             - "null"
           minLength: 1
-          description: Optional aggregated search catalog identifier used for global search without multi-catalog fan-out
+          maxLength: 256
+          description: Optional aggregated search catalog identifier (empty string forbidden). When omitted or null, clients search only catalogs with supportsSearch=true or the active catalog.
         catalogs:
           type: array
           items:
@@ -240,6 +406,8 @@ components:
       properties:
         id:
           type: string
+          minLength: 1
+          maxLength: 256
         title:
           type: string
         originalTitle:
@@ -251,19 +419,40 @@ components:
         posterURL:
           type: string
           format: uri
+          pattern: "^https?://"
+          description: Absolute http:// or https:// image URI; clients MUST NOT send provider credentials cross-origin
         backdropURL:
           type: string
           format: uri
+          pattern: "^https?://"
+          description: Absolute http:// or https:// image URI; clients MUST NOT send provider credentials cross-origin
+        posterAspect:
+          $ref: "#/components/schemas/PosterAspect"
         overview:
           type: string
         rating:
           type: number
+          minimum: 0
+          maximum: 10
+          description: Ten-point rating scale (0.0 to 10.0)
         genres:
           type: array
           items:
             type: string
+        externalIds:
+          $ref: "#/components/schemas/ExternalIds"
+        addedAt:
+          type: string
+          format: date-time
+          description: Optional ISO-8601 UTC timestamp when the item was added
+        updatedAt:
+          type: string
+          format: date-time
+          description: Optional ISO-8601 UTC timestamp when the item was last updated
         playableId:
           type: string
+          minLength: 1
+          maxLength: 256
     CatalogPage:
       type: object
       required:
@@ -277,6 +466,8 @@ components:
           type:
             - string
             - "null"
+          minLength: 1
+          description: Opaque cursor for the next page; omit or return null on the final page (empty string forbidden)
         totalCount:
           type: integer
           minimum: 0
@@ -291,6 +482,8 @@ components:
       properties:
         id:
           type: string
+          minLength: 1
+          maxLength: 256
         seasonNumber:
           type: integer
           minimum: 0
@@ -304,11 +497,19 @@ components:
         stillURL:
           type: string
           format: uri
+          pattern: "^https?://"
+          description: Absolute http:// or https:// still image URI; clients MUST NOT send provider credentials cross-origin
+        airDate:
+          type: string
+          format: date
+          description: Optional original air date (YYYY-MM-DD)
         durationSeconds:
           type: number
           minimum: 0
         playableId:
           type: string
+          minLength: 1
+          maxLength: 256
     Season:
       type: object
       required:
@@ -333,6 +534,8 @@ components:
       properties:
         id:
           type: string
+          minLength: 1
+          maxLength: 256
         title:
           type: string
         originalTitle:
@@ -344,13 +547,22 @@ components:
         posterURL:
           type: string
           format: uri
+          pattern: "^https?://"
+          description: Absolute http:// or https:// image URI; clients MUST NOT send provider credentials cross-origin
         backdropURL:
           type: string
           format: uri
+          pattern: "^https?://"
+          description: Absolute http:// or https:// image URI; clients MUST NOT send provider credentials cross-origin
+        posterAspect:
+          $ref: "#/components/schemas/PosterAspect"
         overview:
           type: string
         rating:
           type: number
+          minimum: 0
+          maximum: 10
+          description: Ten-point rating scale (0.0 to 10.0)
         genres:
           type: array
           items:
@@ -363,11 +575,23 @@ components:
           type: array
           items:
             type: string
+        externalIds:
+          $ref: "#/components/schemas/ExternalIds"
+        addedAt:
+          type: string
+          format: date-time
+          description: Optional ISO-8601 UTC timestamp when the item was added
+        updatedAt:
+          type: string
+          format: date-time
+          description: Optional ISO-8601 UTC timestamp when the item was last updated
         durationSeconds:
           type: number
           minimum: 0
         playableId:
           type: string
+          minLength: 1
+          maxLength: 256
         seasons:
           type: array
           items:
@@ -381,10 +605,13 @@ components:
       properties:
         id:
           type: string
+          minLength: 1
+          description: Stable subtitle track identifier across /v1/streams refreshes
         label:
           type: string
         language:
           type: string
+          description: Optional BCP 47 language tag (e.g. en, zh-Hans)
         format:
           type: string
           enum:
@@ -392,16 +619,28 @@ components:
             - ass
             - ssa
             - vtt
+        forced:
+          type: boolean
+          description: Whether this track is a forced subtitle track
+        default:
+          type: boolean
+          description: Whether this track is marked as the default subtitle track
+        hearingImpaired:
+          type: boolean
+          description: Whether this track is a hearing-impaired / SDH subtitle track
         url:
           type: string
           format: uri
+          pattern: "^https?://"
+          description: Absolute http:// or https:// URI to the standalone subtitle text resource
         headers:
           type: object
-          description: Optional request headers for authenticated subtitle retrieval
+          description: Optional explicit request headers for authenticated subtitle retrieval (isolated from video stream headers; must not contain CR/LF/NUL or override Host/Range/Content-Length/Transfer-Encoding/Connection/Proxy-*)
           additionalProperties:
             type: string
     TimeRange:
       type: object
+      description: Playback interval in seconds satisfying 0 <= startSeconds < endSeconds; clients MUST silently ignore invalid or overlong ranges
       required:
         - startSeconds
         - endSeconds
@@ -421,17 +660,24 @@ components:
       properties:
         id:
           type: string
+          minLength: 1
+          description: Stable stream identifier across /v1/streams refreshes for track re-anchoring
         label:
           type: string
         url:
           type: string
           format: uri
+          pattern: "^https?://"
+          description: Absolute http:// or https:// direct media URI; single-file streams MUST support HTTP Range (206)
         container:
           type: string
+          description: Optional lowercase container hint (e.g. mp4, mkv, mov, webm, ts, hls, dash)
         videoCodec:
           type: string
+          description: Optional lowercase video codec hint (e.g. h264, hevc, av1, vp9)
         audioCodec:
           type: string
+          description: Optional lowercase audio codec hint (e.g. aac, ac3, eac3, dts, truehd, flac, opus)
         width:
           type: integer
           minimum: 1
@@ -441,8 +687,19 @@ components:
         bitrate:
           type: integer
           minimum: 1
+        sizeBytes:
+          type: integer
+          minimum: 0
+          description: Optional total media size in bytes
+        dynamicRange:
+          $ref: "#/components/schemas/DynamicRange"
+        fps:
+          type: number
+          exclusiveMinimum: 0
+          description: Optional video frame rate
         headers:
           type: object
+          description: Optional explicit request headers for this stream (must not contain CR/LF/NUL or override Host/Range/Content-Length/Transfer-Encoding/Connection/Proxy-*)
           additionalProperties:
             type: string
         expiresAt:
@@ -466,6 +723,8 @@ components:
       properties:
         streams:
           type: array
+          minItems: 1
+          description: Non-empty list of available stream options; return 404 or 503 if unavailable
           items:
             $ref: "#/components/schemas/StreamOption"
     ErrorBody:
@@ -480,6 +739,7 @@ components:
           type: string
         details:
           type: object
+          description: Optional structured error metadata (e.g. details.auth AuthDescriptor on 401 for /v1/manifest, or details.reason such as INVALID_CURSOR on 400)
           additionalProperties: true
     ErrorEnvelope:
       type: object

@@ -6,11 +6,19 @@ A lightweight, stateless, read-only HTTP/JSON media feed specification (OpenAPI 
 
 ## Core Design Principles
 
-1. **Frozen 4-Endpoint Read-Only Boundary**: The entire `v1` surface consists of four stateless `GET` endpoints (`GET /v1/manifest`, `GET /v1/catalog/{catalogId}`, `GET /v1/meta/{itemId}`, `GET /v1/streams/{playableId}`), with no write mutations, server-side session state, or remote script execution.
-2. **Dual-Layer `headers` for Direct Playback**: `StreamOption.headers` and `SubtitleTrack.headers` carry per-resource HTTP headers independently, allowing clients to fetch authenticated media streams and external subtitles directly without an intermediate media proxy.
-3. **Native `intro`/`outro` Markers and `expiresAt` Hints**: Streams can declare optional intro/outro skip ranges (`TimeRange`) and dynamic URL expiration timestamps (`expiresAt`), allowing clients to offer skip actions and automatically re-resolve `/v1/streams/{playableId}` upon expiration, `403` responses, or playback resume.
-4. **RFC 3986 `#token=` Single-URL Quick Connect**: Connection credentials can be passed in a single URL fragment (`http(s)://host[:port]#token=...`), which is never transmitted in HTTP requests. Clients strip `#fragment` immediately after parsing and store tokens exclusively in system secure credential storage.
-5. **Stable Identifiers Decoupled from Dynamic Streams**: Catalog `id` and `playableId` remain stable across sessions for favorites, playback progress, and sync, while concrete stream URLs are resolved on demand at playback time.
+1. **Frozen 4-Endpoint Read-Only Boundary**: The entire `v1` surface consists of four stateless `GET` endpoints (`GET /v1/manifest`, `GET /v1/catalog/{catalogId}`, `GET /v1/meta/{itemId}`, `GET /v1/streams/{playableId}`). Clients ignore unknown optional fields and tolerate both omission and `null` for all optional fields.
+2. **Four-Scope Credential Isolation & Dual-Layer `headers`**: Credentials are strictly isolated across API, image, media stream, and external subtitle scopes without cross-origin inheritance. `StreamOption.headers` and `SubtitleTrack.headers` carry explicit per-resource headers so clients fetch media streams and protected subtitles directly without an intermediate proxy.
+3. **Native `intro`/`outro` Markers, `expiresAt` Hints & HTTP `Range` (`206`)**: Single-file stream URLs support HTTP byte `Range` (`206 Partial Content`), `/v1/streams/{playableId}` returns `Cache-Control: no-store`, and metadata endpoints support optional `ETag` / `Vary: Accept-Language` / `304 Not Modified`.
+4. **RFC 3986 `#token=` Single-URL Quick Connect**: Quick-connect credentials pass strictly through the URL fragment (`http(s)://host[:port]#token=...`) with RFC 3986 percent-encoding, never sent over HTTP. Clients strip `#fragment` immediately and store tokens exclusively in system secure credential storage.
+5. **Stable Identifiers Decoupled from Dynamic Streams**: Instance-unique `manifest.id`, provider-unique `itemId`, timeline-scoped `playableId`, and refresh-stable stream/subtitle `id` values remain stable across sessions while stream URLs resolve dynamically on demand.
+
+## Non-Goals
+
+BeamFeed v1 intentionally excludes:
+- Write mutations, favorites editing, playback progress write-back, or user state sync;
+- Server-side transcoding sessions or stateful playback machines;
+- Complex query languages or custom filtering DSLs;
+- OAuth2 flows, DRM key exchange, remote scripting/plugin runtimes, danmaku feeds, or mandatory server-side media probing.
 
 ## Specification
 
@@ -24,14 +32,14 @@ A lightweight, stateless, read-only HTTP/JSON media feed specification (OpenAPI 
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /v1/manifest` | Service metadata, authentication mode, catalogs, and optional `searchCatalogId` |
-| `GET /v1/catalog/{catalogId}` | Cursor-paginated catalog browsing (`cursor`, `limit`) and keyword search (`q`) |
-| `GET /v1/meta/{itemId}` | Full metadata for a movie, video, or multi-season series |
-| `GET /v1/streams/{playableId}` | Direct stream options, request headers, external subtitles, `expiresAt`, and `intro`/`outro` ranges |
+| `GET /v1/manifest` | Instance metadata, authentication descriptor (`401` bootstrap via `details.auth`), catalogs, and optional `searchCatalogId` |
+| `GET /v1/catalog/{catalogId}` | Cursor-paginated catalog browsing (`cursor`, `limit`) and RFC 3986 keyword search (`q`) |
+| `GET /v1/meta/{itemId}` | Full metadata for a movie, video, or multi-season series (`externalIds`, `airDate`, `posterAspect`, `updatedAt`) |
+| `GET /v1/streams/{playableId}` | Direct stream options (`Cache-Control: no-store`), `sizeBytes`/`dynamicRange`/`fps`, isolated headers, subtitles, `expiresAt`, and `intro`/`outro` ranges |
 
 ## Quick Start
 
-This repository includes a zero-dependency Python 3 reference server ([examples/local-folder-provider/server.py](examples/local-folder-provider/server.py)) that serves a local media directory with HTTP `Range` streaming, external subtitle matching (`.srt`, `.ass`, `.ssa`, `.vtt`), and Bearer authentication.
+This repository includes a zero-dependency Python 3 reference server ([examples/local-folder-provider/server.py](examples/local-folder-provider/server.py)) that serves a local media directory with instance-unique `manifest.id`, HTTP `Range` (`206`) streaming, `ETag`/`304` conditional caching, BCP 47 + `.forced`/`.default`/`.sdh`/`.hi` external subtitle matching, and Bearer authentication with `401` `details.auth` bootstrap hints.
 
 Start the reference provider pointing to a local folder:
 
